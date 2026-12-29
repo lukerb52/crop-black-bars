@@ -1,0 +1,369 @@
+#!/usr/bin/env bash
+#
+# crop-black-bars - detect the black bars (letterboxing/pillarboxing) that are
+# sometimes encoded into a video and remove them by re-encoding the video
+# stream with a crop filter. All other streams are copied unchanged.
+#
+# Copyright (C) 2026 clmb
+#
+# This program is free software: you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the Free
+# Software Foundation, either version 3 of the License, or (at your option)
+# any later version.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+# more details.
+#
+# You should have received a copy of the GNU General Public License along with
+# this program. If not, see <https://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+set -o nounset -o pipefail
+
+readonly PROG=${0##*/}
+readonly VERSION=1.0.0
+
+# Options and their defaults.
+encoder=auto
+crf=            # empty: per-encoder default, see encoder_args()
+preset=         # empty: encoder default
+samples=5
+sample_len=5
+limit=0.094     # ~24/255; values <= 1 are scaled to the bit depth by ffmpeg
+round=2
+output=
+dry_run=0
+force=0
+inputs=()
+ffmpeg_extra=()
+
+encoders=       # video encoders supported by the installed ffmpeg
+interrupted=0
+
+usage() {
+	cat <<EOF
+Usage: $PROG [OPTIONS] FILE... [-- FFMPEG_OUTPUT_OPTIONS...]
+
+Detect black bars (letterboxing/pillarboxing) encoded into a video and remove
+them by re-encoding the video stream with a crop filter. Audio, subtitles,
+attachments, chapters and metadata are copied unchanged.
+
+Output is written next to each input as NAME.crop.EXT unless -o is given.
+Files without black bars are skipped.
+
+Options:
+  -o, --output FILE        output file (only with a single input)
+  -e, --encoder NAME       ffmpeg video encoder (default: auto, see below)
+  -q, --crf N              quality, lower is better (default: per encoder)
+  -p, --preset NAME        encoder preset (default: encoder's default)
+  -s, --samples N          number of points in the video to scan (default: $samples)
+  -t, --sample-length SEC  seconds to scan at each point (default: $sample_len)
+  -l, --limit N            black threshold; 0-1 is relative to the bit depth,
+                           larger values are absolute (default: $limit)
+  -r, --round N            make cropped width/height divisible by N (default: $round)
+  -n, --dry-run            detect and print the ffmpeg command without encoding
+  -f, --force              overwrite existing output files
+  -h, --help               show this help and exit
+  -V, --version            show the version and exit
+
+Arguments after -- are passed to ffmpeg as extra output options, e.g.
+  $PROG movie.mkv -- -tune film
+
+Automatic encoder selection by source codec (default CRF in brackets):
+  hevc -> libx265 [20]   vp9 -> libvpx-vp9 [24]   av1 -> libsvtav1 [25]
+  anything else -> libx264 [17]
+EOF
+}
+
+msg()  { printf '%s\n' "$*" >&2; }
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+err()  { printf '%s: error: %s\n' "$PROG" "$*" >&2; }
+
+die_usage() {
+	err "$*"
+	printf "Try '%s --help' for more information.\n" "$PROG" >&2
+	exit 2
+}
+
+is_posint() { [[ $1 =~ ^[1-9][0-9]*$ ]]; }
+is_num()    { [[ $1 =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; }
+
+# Prefix relative paths with ./ so names starting with '-' or containing
+# 'proto:' are not taken as options or protocols by ffmpeg.
+safe_path() {
+	case $1 in
+		/* | ./* | ../*) printf '%s' "$1" ;;
+		*) printf './%s' "$1" ;;
+	esac
+}
+
+parse_args() {
+	while (( $# )); do
+		case $1 in
+			--?*=*)
+				set -- "${1%%=*}" "${1#*=}" "${@:2}"
+				continue
+				;;
+			-o | --output | -e | --encoder | -q | --crf | -p | --preset | \
+			-s | --samples | -t | --sample-length | -l | --limit | -r | --round)
+				(( $# >= 2 )) || die_usage "option '$1' requires an argument"
+				case $1 in
+					-o | --output)        output=$2 ;;
+					-e | --encoder)       encoder=$2 ;;
+					-q | --crf)           crf=$2 ;;
+					-p | --preset)        preset=$2 ;;
+					-s | --samples)       samples=$2 ;;
+					-t | --sample-length) sample_len=$2 ;;
+					-l | --limit)         limit=$2 ;;
+					-r | --round)         round=$2 ;;
+				esac
+				shift
+				;;
+			-n | --dry-run) dry_run=1 ;;
+			-f | --force)   force=1 ;;
+			-h | --help)    usage; exit 0 ;;
+			-V | --version)
+				printf '%s %s\n' "$PROG" "$VERSION"
+				printf 'License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>\n'
+				exit 0
+				;;
+			--)
+				shift
+				ffmpeg_extra=("$@")
+				break
+				;;
+			-?*) die_usage "unknown option '$1'" ;;
+			*) inputs+=("$1") ;;
+		esac
+		shift
+	done
+
+	(( ${#inputs[@]} )) || die_usage "no input files"
+	[[ -z $output || ${#inputs[@]} -eq 1 ]] || die_usage "--output can only be used with a single input"
+	[[ -z $crf ]] || is_num "$crf" || die_usage "invalid CRF '$crf'"
+	is_posint "$samples" || die_usage "invalid number of samples '$samples'"
+	is_num "$sample_len" && [[ $sample_len =~ [1-9] ]] || die_usage "invalid sample length '$sample_len'"
+	is_num "$limit" || die_usage "invalid limit '$limit'"
+	is_posint "$round" || die_usage "invalid rounding '$round'"
+}
+
+have_encoder() { grep -qxF -- "$1" <<< "$encoders"; }
+
+# Print the encoder to use for a source codec.
+auto_encoder() {
+	local enc
+	case $1 in
+		hevc) enc=libx265 ;;
+		vp9)  enc=libvpx-vp9 ;;
+		av1)  enc=libsvtav1 ;;
+		*)    enc=libx264 ;;
+	esac
+	if [[ $enc != libx264 ]] && ! have_encoder "$enc"; then
+		warn "encoder $enc is not available, falling back to libx264"
+		enc=libx264
+	fi
+	printf '%s' "$enc"
+}
+
+# Set enc_args to the quality options for encoder $1.
+encoder_args() {
+	case $1 in
+		libx264)    enc_args=(-crf "${crf:-17}") ;;
+		libx265)    enc_args=(-crf "${crf:-20}" -x265-params log-level=warning) ;;
+		libvpx-vp9) enc_args=(-crf "${crf:-24}" -b:v 0 -row-mt 1) ;;
+		libsvtav1)  enc_args=(-crf "${crf:-25}") ;;
+		libaom-av1) enc_args=(-crf "${crf:-25}" -b:v 0) ;;
+		*)          enc_args=(); [[ -z $crf ]] || enc_args=(-crf "$crf") ;;
+	esac
+	[[ -z $preset ]] || enc_args+=(-preset "$preset")
+}
+
+# Probe the main video stream of $1. Sets v_index, v_codec, v_width, v_height,
+# nb_streams and duration (empty if unknown).
+probe() {
+	local key value
+	v_index='' v_codec='' v_width='' v_height='' nb_streams='' duration=''
+	while IFS='=' read -r key value; do
+		case $key in
+			index)      v_index=$value ;;
+			codec_name) v_codec=$value ;;
+			width)      v_width=$value ;;
+			height)     v_height=$value ;;
+		esac
+	done < <(ffprobe -v error -select_streams V:0 \
+		-show_entries stream=index,codec_name,width,height \
+		-of default=noprint_wrappers=1 -i "$1")
+	[[ -n $v_index && -n $v_width && -n $v_height ]] || return 1
+
+	while IFS='=' read -r key value; do
+		case $key in
+			nb_streams) nb_streams=$value ;;
+			duration)   duration=$value ;;
+		esac
+	done < <(ffprobe -v error -show_entries format=nb_streams,duration \
+		-of default=noprint_wrappers=1 -i "$1")
+	is_posint "$nb_streams" || return 1
+	is_num "$duration" || duration=''
+}
+
+# Run cropdetect on $samples evenly spaced parts of $1 and print the smallest
+# area that contains every detected area as W:H:X:Y.
+detect_crop() {
+	local start
+	local -a starts=(0)
+
+	if [[ -n $duration ]] && awk -v d="$duration" -v l="$sample_len" 'BEGIN { exit !(d > l) }'; then
+		mapfile -t starts < <(awk -v d="$duration" -v l="$sample_len" -v n="$samples" \
+			'BEGIN { for (i = 1; i <= n; i++) printf "%.3f\n", (d - l) * i / (n + 1) }')
+	fi
+
+	for start in "${starts[@]}"; do
+		(( interrupted )) && break
+		ffmpeg -hide_banner -nostdin -nostats -ss "$start" -i "$1" -t "$sample_len" \
+			-map "0:$v_index" -vf "cropdetect=limit=$limit:round=$round:reset=0" \
+			-f null - 2>&1 \
+			| grep -o 'crop=[0-9]*:[0-9]*:[0-9]*:[0-9]*' | tail -n 1 || true
+	done | awk -F '[=:]' -v r="$round" '
+		$2 > 0 && $3 > 0 {
+			x1 = $4; y1 = $5; x2 = $4 + $2; y2 = $5 + $3
+			if (!n++) { X1 = x1; Y1 = y1; X2 = x2; Y2 = y2 }
+			if (x1 < X1) X1 = x1
+			if (y1 < Y1) Y1 = y1
+			if (x2 > X2) X2 = x2
+			if (y2 > Y2) Y2 = y2
+		}
+		END {
+			if (!n) exit 1
+			w = X2 - X1; h = Y2 - Y1
+			dw = w % r; dh = h % r
+			x = X1 + int(dw / 2); y = Y1 + int(dh / 2)
+			x -= x % 2; y -= y % 2
+			printf "%d:%d:%d:%d\n", w - dw, h - dh, x, y
+		}'
+}
+
+# Crop one file. Returns non-zero on failure.
+process() {
+	local name=$1 input output=$2 crop w h enc rc i
+	local -a enc_args codecs cmd
+
+	if [[ ! -f $name ]]; then
+		err "$name: no such file"
+		return 1
+	fi
+	input=$(safe_path "$name")
+
+	if [[ -z $output ]]; then
+		if [[ ${input##*/} == ?*.* ]]; then
+			output=${input%.*}.crop.${input##*.}
+		else
+			output=$input.crop.mkv
+		fi
+	fi
+	output=$(safe_path "$output")
+
+	if [[ $input -ef $output ]]; then
+		err "$name: output would overwrite the input"
+		return 1
+	fi
+	if [[ -e $output ]] && (( ! force && ! dry_run )); then
+		err "$output already exists (use --force to overwrite)"
+		return 1
+	fi
+
+	if ! probe "$input"; then
+		err "$name: no video stream found"
+		return 1
+	fi
+
+	msg "$name: scanning for black bars..."
+	crop=$(detect_crop "$input")
+	(( interrupted )) && return 1
+	if [[ -z $crop ]]; then
+		err "$name: could not detect the picture area"
+		return 1
+	fi
+
+	IFS=: read -r w h _ <<< "$crop"
+	# Also compare against the swapped size in case the video is rotated.
+	if (( (v_width - w < round && v_height - h < round) ||
+	      (v_height - w < round && v_width - h < round) )); then
+		msg "$name: no black bars detected, skipping"
+		return 0
+	fi
+	msg "$name: ${v_width}x${v_height} -> ${w}x${h} (crop=$crop)"
+
+	enc=$encoder
+	[[ $enc != auto ]] || enc=$(auto_encoder "$v_codec")
+	encoder_args "$enc"
+
+	# -map 0 keeps the input's stream order, so stream indexes are the same in
+	# the output. Re-encode the main video stream and copy everything else.
+	codecs=()
+	for (( i = 0; i < nb_streams; i++ )); do
+		if (( i == v_index )); then
+			codecs+=(-c:"$i" "$enc" -filter:"$i" "crop=$crop")
+		else
+			codecs+=(-c:"$i" copy)
+		fi
+	done
+
+	cmd=(ffmpeg -hide_banner -nostdin -loglevel warning -stats -y -i "$input"
+		-map 0 "${codecs[@]}"
+		"${enc_args[@]}" "${ffmpeg_extra[@]}" "$output")
+
+	if (( dry_run )); then
+		printf '%q ' "${cmd[@]}"
+		printf '\n'
+		return 0
+	fi
+
+	msg "$name: encoding video ($v_codec -> $enc)"
+	"${cmd[@]}"
+	rc=$?
+	# ffmpeg exits with 255 when it was stopped by a signal.
+	(( rc != 255 )) || interrupted=1
+	if (( rc != 0 || interrupted )); then
+		rm -f -- "$output"
+		(( interrupted )) || err "$name: ffmpeg failed with exit status $rc"
+		return 1
+	fi
+	msg "$name: wrote $output"
+}
+
+main() {
+	local dep input i=0 status=0
+
+	parse_args "$@"
+
+	for dep in ffmpeg ffprobe awk; do
+		if ! command -v "$dep" > /dev/null; then
+			err "required command not found: $dep"
+			exit 1
+		fi
+	done
+
+	encoders=$(ffmpeg -hide_banner -encoders 2> /dev/null | awk '$1 ~ /^V/ { print $2 }')
+	if [[ $encoder != auto ]] && ! have_encoder "$encoder"; then
+		err "video encoder '$encoder' is not supported by your ffmpeg"
+		exit 1
+	fi
+
+	trap 'interrupted=1' INT TERM
+
+	for input in "${inputs[@]}"; do
+		(( ++i ))
+		(( ${#inputs[@]} == 1 )) || msg "[$i/${#inputs[@]}] $input"
+		process "$input" "$output" || status=1
+		if (( interrupted )); then
+			msg "$PROG: interrupted"
+			exit 130
+		fi
+	done
+	exit "$status"
+}
+
+main "$@"
